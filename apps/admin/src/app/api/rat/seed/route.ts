@@ -1,17 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
-
-function getAdminClient() {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-  const supabaseServiceKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'placeholder-service-key';
-
-  return createClient(supabaseUrl, supabaseServiceKey);
-}
 
 const DEFAULT_ECOM_TREATMENTS = [
   {
@@ -146,7 +136,32 @@ const DEFAULT_ECOM_TREATMENTS = [
 
 export async function POST(request: NextRequest) {
   try {
-    const supabase = getAdminClient();
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+    }
+
+    const { data: profile, error: profileError } = await supabase
+      .from('user_profiles')
+      .select('role, tenant_id')
+      .eq('id', user.id)
+      .single();
+
+    if (
+      profileError ||
+      !profile ||
+      (profile.role !== 'agency_admin' && profile.role !== 'client_operator')
+    ) {
+      return NextResponse.json(
+        { error: 'Permisos insuficientes para cargar tratamientos estándar' },
+        { status: 403 }
+      );
+    }
+
     const body = await request.json();
     const { tenant_id, tenant_slug } = body;
 
@@ -167,6 +182,13 @@ export async function POST(request: NextRequest) {
 
     if (!targetTenantId) {
       return NextResponse.json({ error: 'tenant_id o tenant_slug requerido' }, { status: 400 });
+    }
+
+    if (profile.role === 'client_operator' && profile.tenant_id !== targetTenantId) {
+      return NextResponse.json(
+        { error: 'No autorizado para cargar tratamientos en otro cliente' },
+        { status: 403 }
+      );
     }
 
     // Insertar los 8 tratamientos para este tenant

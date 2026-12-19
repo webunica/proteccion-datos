@@ -26,8 +26,20 @@ import {
   dispatchConsentEvent,
   initGoogleConsentMode,
 } from './consent';
-import { createBanner } from './banner';
+import { createBanner, type BannerConfig } from './banner';
 import { initRightsForm } from './rights-form';
+
+interface RemoteTenantConfig {
+  name?: string;
+  primaryColor?: string;
+  textColor?: string;
+  backgroundColor?: string;
+  position?: 'bottom' | 'top';
+  bannerPosition?: 'bottom' | 'top';
+  language?: 'es' | 'en';
+  policy_version?: string;
+  privacy_url?: string;
+}
 
 (function () {
   // -------------------------------------------------------------------------
@@ -73,10 +85,16 @@ import { initRightsForm } from './rights-form';
     scriptSrcOrigin ||
     'https://proteccion-datos-admin.vercel.app'
   ).replace(/\/$/, '');
-  const primaryColor = attr('data-color') || '#2563eb';
-  const privacyUrl =
-    attr('data-privacy-url') || '#politica-privacidad';
-  const tenantName = attr('data-name') || 'esta tienda';
+  const explicitColor = attr('data-color');
+  const explicitTextColor = attr('data-text-color');
+  const explicitBackgroundColor = attr('data-bg-color');
+  const explicitPosition = attr('data-position');
+  const explicitPrivacyUrl = attr('data-privacy-url');
+  const explicitName = attr('data-name');
+
+  const primaryColor = explicitColor || '#2563eb';
+  const privacyUrl = explicitPrivacyUrl || '#politica-privacidad';
+  const tenantName = explicitName || 'esta tienda';
 
   if (!tenantSlug) {
     console.warn(
@@ -86,18 +104,85 @@ import { initRightsForm } from './rights-form';
   }
 
   // -------------------------------------------------------------------------
-  // 2. Banner configuration object
+  // 2. Banner configuration object & policy version
   // -------------------------------------------------------------------------
 
-  const bannerConfig = {
+  let policyVersion = '1.0';
+
+  const bannerConfig: BannerConfig = {
     primaryColor,
-    textColor: '#111827',
-    backgroundColor: '#ffffff',
-    position: 'bottom' as const,
-    language: 'es' as const,
+    textColor: explicitTextColor || '#111827',
+    backgroundColor: explicitBackgroundColor || '#ffffff',
+    position: explicitPosition === 'top' ? 'top' : 'bottom',
+    language: 'es',
     privacyPolicyUrl: privacyUrl,
     tenantName,
   };
+
+  /**
+   * Fetches dynamic tenant configuration from the backend with a short timeout
+   * (~2000ms). Explicit `data-*` attributes take precedence over remote values.
+   * Failures or timeouts are silently ignored so the widget never blocks.
+   */
+  async function loadRemoteConfig(): Promise<void> {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), 2000)
+      : undefined;
+
+    try {
+      const res = await fetch(
+        `${apiBaseUrl}/api/config/${encodeURIComponent(tenantSlug)}`,
+        {
+          method: 'GET',
+          signal: controller?.signal,
+        },
+      );
+      if (!res.ok) return;
+
+      const remote = (await res.json()) as RemoteTenantConfig;
+      if (!remote || typeof remote !== 'object') return;
+
+      if (!explicitColor && remote.primaryColor) {
+        bannerConfig.primaryColor = remote.primaryColor;
+      }
+      if (!explicitTextColor && remote.textColor) {
+        bannerConfig.textColor = remote.textColor;
+      }
+      if (!explicitBackgroundColor && remote.backgroundColor) {
+        bannerConfig.backgroundColor = remote.backgroundColor;
+      }
+      const remotePosition = remote.position || remote.bannerPosition;
+      if (
+        !explicitPosition &&
+        (remotePosition === 'top' || remotePosition === 'bottom')
+      ) {
+        bannerConfig.position = remotePosition;
+      }
+      if (!explicitPrivacyUrl && remote.privacy_url) {
+        bannerConfig.privacyPolicyUrl = remote.privacy_url;
+      }
+      if (!explicitName && remote.name) {
+        bannerConfig.tenantName = remote.name;
+      }
+      if (remote.language === 'es' || remote.language === 'en') {
+        bannerConfig.language = remote.language;
+      }
+      if (
+        typeof remote.policy_version === 'string' &&
+        remote.policy_version.trim()
+      ) {
+        policyVersion = remote.policy_version.trim();
+      }
+    } catch {
+      // Network error or timeout — proceed using data-* attributes / defaults
+    } finally {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    }
+  }
 
   // -------------------------------------------------------------------------
   // 3. Consent handler
@@ -111,7 +196,7 @@ import { initRightsForm } from './rights-form';
   }): void {
     const state = {
       given: true,
-      version: '1.0',
+      version: policyVersion,
       timestamp: Date.now(),
       categories,
     };
@@ -127,7 +212,7 @@ import { initRightsForm } from './rights-form';
   // -------------------------------------------------------------------------
 
   function initBanner(): void {
-    if (!hasValidConsent()) {
+    if (!hasValidConsent(policyVersion)) {
       createBanner(bannerConfig, handleConsentAccepted);
     } else {
       // Re-dispatch stored consent so GTM / listeners get the state on load
@@ -152,7 +237,7 @@ import { initRightsForm } from './rights-form';
       'bottom:16px',
       'left:16px',
       'z-index:999998',
-      `background:${primaryColor}`,
+      `background:${bannerConfig.primaryColor}`,
       'color:#fff',
       'border:none',
       'border-radius:20px',
@@ -194,8 +279,9 @@ import { initRightsForm } from './rights-form';
   // 6. Bootstrap: wait for DOM if needed
   // -------------------------------------------------------------------------
 
-  function boot(): void {
+  async function boot(): Promise<void> {
     initGoogleConsentMode();
+    await loadRemoteConfig();
     initBanner();
     initRightsForms();
   }

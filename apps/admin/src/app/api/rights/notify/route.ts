@@ -1,17 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/server';
+import { sendEmail } from '@/lib/email';
 
 export const dynamic = 'force-dynamic';
-
-function getAdminClient() {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-  const supabaseServiceKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'placeholder-service-key';
-
-  return createClient(supabaseUrl, supabaseServiceKey);
-}
 
 const RIGHTS_TYPE_LABELS: Record<string, string> = {
   access: 'Acceso a Datos Personales',
@@ -32,7 +23,28 @@ const STATUS_LABELS: Record<string, string> = {
 
 export async function POST(request: NextRequest) {
   try {
-    const supabase = getAdminClient();
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+    }
+
+    const { data: profile, error: profileError } = await supabase
+      .from('user_profiles')
+      .select('role, tenant_id')
+      .eq('id', user.id)
+      .single();
+
+    if (profileError || !profile || profile.role === 'client_viewer') {
+      return NextResponse.json(
+        { error: 'Permisos insuficientes para gestionar solicitudes ARSOP+' },
+        { status: 403 }
+      );
+    }
+
     const body = await request.json();
     const {
       request_id,
@@ -60,6 +72,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: 'Solicitud ARSOP+ no encontrada' },
         { status: 404 }
+      );
+    }
+
+    if (profile.role !== 'agency_admin' && reqData.tenant_id !== profile.tenant_id) {
+      return NextResponse.json(
+        { error: 'No autorizado para gestionar solicitudes de este cliente' },
+        { status: 403 }
       );
     }
 
@@ -98,6 +117,7 @@ export async function POST(request: NextRequest) {
     // 3. Registrar en audit_logs
     await supabase.from('audit_logs').insert({
       tenant_id: reqData.tenant_id,
+      user_id: user.id,
       action: `rights_request_${new_status}`,
       entity_type: 'rights_request',
       entity_id: request_id,
@@ -230,35 +250,14 @@ export async function POST(request: NextRequest) {
         `;
       }
 
-      if (emailSubject && emailHtml && process.env.RESEND_API_KEY) {
-        try {
-          const resendRes = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: process.env.EMAIL_FROM || 'proteccion-datos@webunica.cl',
-              to: [reqData.requester_email],
-              subject: emailSubject,
-              html: emailHtml,
-            }),
-          });
-
-          if (resendRes.ok) {
-            emailSent = true;
-            emailDetail = 'Enviado exitosamente vía Resend';
-          } else {
-            const errData = await resendRes.json();
-            emailDetail = `Error en Resend: ${errData?.message || 'Error desconocido'}`;
-          }
-        } catch (mailErr: any) {
-          emailDetail = `Falla en transporte: ${mailErr?.message || mailErr}`;
-        }
-      } else if (!process.env.RESEND_API_KEY) {
-        emailSent = true;
-        emailDetail = 'Simulado (RESEND_API_KEY no configurada)';
+      if (emailSubject && emailHtml) {
+        const mailResult = await sendEmail({
+          to: reqData.requester_email,
+          subject: emailSubject,
+          html: emailHtml,
+        });
+        emailSent = mailResult.sent;
+        emailDetail = mailResult.detail;
       }
     }
 

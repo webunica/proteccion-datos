@@ -1,16 +1,114 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
 
-function getAdminClient() {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
-  const supabaseServiceKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'placeholder-service-key';
+function isPrivateOrReservedIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || !parts.every((p) => /^\d+$/.test(p))) {
+    return false;
+  }
+  const octets = parts.map(Number);
+  if (octets.some((n) => n < 0 || n > 255)) {
+    return true;
+  }
 
-  return createClient(supabaseUrl, supabaseServiceKey);
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isSafeExternalUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']')
+    ? rawHost.slice(1, -1)
+    : rawHost;
+
+  if (!host) return false;
+
+  // Rechazar localhost y sufijos internos/locales
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return false;
+  }
+
+  // Rechazar IPv6 loopback, link-local, ULA o IPv4 mapeado
+  if (host.includes(':')) {
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('::ffff:')
+    ) {
+      return false;
+    }
+    return false; // Solo permitir dominios/IPv4 públicos para auditoría storefront
+  }
+
+  // Rechazar nombres sin punto (p. ej. hostnames internos o IPs en entero/hex)
+  if (!host.includes('.')) {
+    return false;
+  }
+
+  // Rechazar rangos IPv4 privados, loopback o link-local
+  if (isPrivateOrReservedIpv4(host)) {
+    return false;
+  }
+
+  return true;
+}
+
+async function safeFetchStorefront(initialUrl: string, signal: AbortSignal): Promise<Response | null> {
+  let currentUrl = initialUrl;
+
+  for (let hops = 0; hops < 4; hops++) {
+    if (!isSafeExternalUrl(currentUrl)) {
+      return null;
+    }
+
+    const res = await fetch(currentUrl, {
+      signal,
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'Ley21719ComplianceBot/1.0 (Storefront Privacy Auditor; Chile)',
+      },
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) return res;
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    return res;
+  }
+
+  return null;
 }
 
 function corsHeaders() {
@@ -26,7 +124,25 @@ export async function POST(
   { params }: { params: Promise<{ tenant_slug: string }> }
 ) {
   try {
-    const supabase = getAdminClient();
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json({ error: 'No autorizado' }, { status: 401, headers: corsHeaders() });
+    }
+
+    const { data: profile, error: profileError } = await supabase
+      .from('user_profiles')
+      .select('role, tenant_id')
+      .eq('id', user.id)
+      .single();
+
+    if (profileError || !profile) {
+      return NextResponse.json({ error: 'Perfil de usuario no encontrado' }, { status: 403, headers: corsHeaders() });
+    }
+
     const { tenant_slug } = await params;
 
     if (!tenant_slug) {
@@ -42,6 +158,13 @@ export async function POST(
 
     if (tenantError || !tenant) {
       return NextResponse.json({ error: 'Cliente no encontrado' }, { status: 404, headers: corsHeaders() });
+    }
+
+    if (profile.role !== 'agency_admin' && tenant.id !== profile.tenant_id) {
+      return NextResponse.json(
+        { error: 'No autorizado para auditar este cliente' },
+        { status: 403, headers: corsHeaders() }
+      );
     }
 
     // 2. Verificar datos en base de datos
@@ -72,23 +195,25 @@ export async function POST(
     let crawlSuccess = false;
 
     if (targetUrl) {
-      if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+      if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(targetUrl)) {
         targetUrl = 'https://' + targetUrl;
+      }
+
+      if (!isSafeExternalUrl(targetUrl)) {
+        return NextResponse.json(
+          { error: 'URL del storefront no permitida por validación anti-SSRF' },
+          { status: 400, headers: corsHeaders() }
+        );
       }
 
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 6000);
 
-        const res = await fetch(targetUrl, {
-          signal: controller.signal,
-          headers: {
-            'User-Agent': 'Ley21719ComplianceBot/1.0 (Storefront Privacy Auditor; Chile)',
-          },
-        });
+        const res = await safeFetchStorefront(targetUrl, controller.signal);
         clearTimeout(timeoutId);
 
-        if (res.ok) {
+        if (res && res.ok) {
           crawlSuccess = true;
           const html = await res.text();
 

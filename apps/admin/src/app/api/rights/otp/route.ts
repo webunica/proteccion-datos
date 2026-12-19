@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import { sendEmail } from '@/lib/email';
+import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,8 +31,20 @@ export async function OPTIONS() {
   });
 }
 
+function getOtpSecret(): string {
+  const secret = process.env.IP_HASH_SALT;
+  if (secret && secret.trim().length > 0) {
+    return secret;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('IP_HASH_SALT es obligatorio en entorno de producción');
+  }
+  console.warn('[SECURITY] IP_HASH_SALT no está definido; usando fallback local solo para desarrollo.');
+  return 'dev-only-ley21719-otp-secret';
+}
+
 function computeSignature(message: string): string {
-  const secret = process.env.IP_HASH_SALT || 'ley21719-otp-secret-key-32chars';
+  const secret = getOtpSecret();
   return crypto.createHmac('sha256', secret).update(message).digest('hex');
 }
 
@@ -39,7 +53,27 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { action, tenant_slug, email, requester_name, otp_code, otp_token } = body;
 
+    const clientIp = getClientIp(request);
+
     if (action === 'send') {
+      const rateLimit = checkRateLimit(`otp:send:${clientIp}`, {
+        maxRequests: 5,
+        windowMs: 15 * 60 * 1000,
+      });
+
+      if (!rateLimit.allowed) {
+        return NextResponse.json(
+          { error: 'Demasiadas solicitudes de código OTP. Intenta nuevamente más tarde.' },
+          {
+            status: 429,
+            headers: {
+              ...corsHeaders(),
+              'Retry-After': String(rateLimit.retryAfterSeconds),
+            },
+          }
+        );
+      }
+
       if (!tenant_slug || !email) {
         return NextResponse.json(
           { error: 'tenant_slug y email son obligatorios' },
@@ -72,45 +106,35 @@ export async function POST(request: NextRequest) {
       const signature = computeSignature(`${normalizedEmail}:${code}:${expiry}`);
       const token = `${expiry}.${signature}`;
 
-      // Enviar correo con Resend si está configurado
-      if (process.env.RESEND_API_KEY) {
-        try {
-          await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: process.env.EMAIL_FROM || 'proteccion-datos@webunica.cl',
-              to: [normalizedEmail],
-              subject: `Código de verificación de identidad: ${code} — Ley 21.719 (${storeName})`,
-              html: `
-                <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; color: #111827;">
-                  <div style="background: linear-gradient(135deg, #1d4ed8, #2563eb); border-radius: 12px; padding: 20px; color: white; text-align: center; margin-bottom: 24px;">
-                    <h2 style="margin: 0; font-size: 20px;">Verificación de Identidad — Ley 21.719</h2>
-                    <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.9;">${storeName}</p>
-                  </div>
-                  <p>Hola <strong>${requester_name || 'Titular de Datos'}</strong>,</p>
-                  <p>Para procesar con seguridad tu solicitud de ejercicio de derechos conforme al <strong>Artículo 21 de la Ley 21.719</strong> y prevenir la suplantación de identidad, ingresa el siguiente código de verificación:</p>
-                  
-                  <div style="text-align: center; margin: 28px 0;">
-                    <div style="display: inline-block; background: #f1f5f9; border: 2px dashed #cbd5e1; border-radius: 12px; padding: 16px 36px; font-family: monospace; font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #1e3a8a;">
-                      ${code}
-                    </div>
-                    <p style="color: #64748b; font-size: 12px; margin-top: 8px;">Este código es de un solo uso y expirará en 15 minutos.</p>
-                  </div>
+      // Enviar correo centralizado
+      const mailResult = await sendEmail({
+        to: normalizedEmail,
+        subject: `Código de verificación de identidad: ${code} — Ley 21.719 (${storeName})`,
+        html: `
+          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; color: #111827;">
+            <div style="background: linear-gradient(135deg, #1d4ed8, #2563eb); border-radius: 12px; padding: 20px; color: white; text-align: center; margin-bottom: 24px;">
+              <h2 style="margin: 0; font-size: 20px;">Verificación de Identidad — Ley 21.719</h2>
+              <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.9;">${storeName}</p>
+            </div>
+            <p>Hola <strong>${requester_name || 'Titular de Datos'}</strong>,</p>
+            <p>Para procesar con seguridad tu solicitud de ejercicio de derechos conforme al <strong>Artículo 21 de la Ley 21.719</strong> y prevenir la suplantación de identidad, ingresa el siguiente código de verificación:</p>
+            
+            <div style="text-align: center; margin: 28px 0;">
+              <div style="display: inline-block; background: #f1f5f9; border: 2px dashed #cbd5e1; border-radius: 12px; padding: 16px 36px; font-family: monospace; font-size: 32px; font-weight: 700; letter-spacing: 8px; color: #1e3a8a;">
+                ${code}
+              </div>
+              <p style="color: #64748b; font-size: 12px; margin-top: 8px;">Este código es de un solo uso y expirará en 15 minutos.</p>
+            </div>
 
-                  <p style="font-size: 13px; color: #475569;">Si tú no iniciaste esta solicitud de derechos de protección de datos, puedes desestimar este mensaje; tus datos no serán modificados ni eliminados.</p>
-                  <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
-                  <p style="font-size: 11px; color: #94a3b8; text-align: center;">Sistema de Cumplimiento Ley 21.719 de Protección de Datos Personales de la República de Chile.</p>
-                </div>
-              `,
-            }),
-          });
-        } catch (mailErr) {
-          console.warn('Error enviando email OTP:', mailErr);
-        }
+            <p style="font-size: 13px; color: #475569;">Si tú no iniciaste esta solicitud de derechos de protección de datos, puedes desestimar este mensaje; tus datos no serán modificados ni eliminados.</p>
+            <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+            <p style="font-size: 11px; color: #94a3b8; text-align: center;">Sistema de Cumplimiento Ley 21.719 de Protección de Datos Personales de la República de Chile.</p>
+          </div>
+        `,
+      });
+
+      if (!mailResult.sent) {
+        console.warn('Error enviando email OTP:', mailResult.detail);
       }
 
       return NextResponse.json(
@@ -125,6 +149,24 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'verify') {
+      const rateLimit = checkRateLimit(`otp:verify:${clientIp}`, {
+        maxRequests: 15,
+        windowMs: 15 * 60 * 1000,
+      });
+
+      if (!rateLimit.allowed) {
+        return NextResponse.json(
+          { valid: false, error: 'Demasiados intentos de verificación. Intenta nuevamente más tarde.' },
+          {
+            status: 429,
+            headers: {
+              ...corsHeaders(),
+              'Retry-After': String(rateLimit.retryAfterSeconds),
+            },
+          }
+        );
+      }
+
       if (!email || !otp_code || !otp_token) {
         return NextResponse.json(
           { valid: false, error: 'Faltan parámetros requeridos (email, otp_code, otp_token)' },

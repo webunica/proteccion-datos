@@ -12,6 +12,10 @@ Sistema SaaS multi-tenant para gestionar el cumplimiento de la **Ley 21.719 de P
 | **Políticas** | Editor y versionado de políticas de privacidad |
 | **Brechas** | Registro y notificación de incidentes de seguridad |
 | **Cumplimiento** | Score de cumplimiento 0–100 con alertas |
+| **EIPD** | Evaluaciones de Impacto en la Protección de Datos (DPIA) |
+| **DPA** | Gestión de acuerdos de encargo de tratamiento (Data Processing Agreements) con proveedores |
+| **Verificación Pública** | Sello y página pública verificable en `/verify/[slug]` |
+| **Auditoría en vivo** | Registro en tiempo real de eventos, consentimientos y acciones administrativas |
 
 ## Estructura del monorepo
 
@@ -35,7 +39,7 @@ sist-protec-datos/
 
 | Capa | Tecnología |
 |------|-----------|
-| Framework | Next.js 14 (App Router) |
+| Framework | Next.js 15 (App Router) + React 19 |
 | Lenguaje | TypeScript 5.4 |
 | Estilos | Tailwind CSS |
 | Base de datos | Supabase (PostgreSQL + Auth + Storage) |
@@ -140,7 +144,7 @@ tenants (1) ──< breach_incidents
 tenants (1) ──< audit_logs
 ```
 
-Row Level Security (RLS) asegura aislamiento completo entre tenants a nivel de base de datos.
+Row Level Security (RLS) asegura aislamiento completo entre tenants a nivel de base de datos, reforzado mediante la migración `004_security_hardening.sql` (endurecimiento de políticas RLS y controles de acceso).
 
 ## Despliegue en Vercel
 

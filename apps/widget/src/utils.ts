@@ -13,8 +13,12 @@
  */
 export function generateSessionId(): string {
   const KEY = 'ley21719_sid';
-  const existing = sessionStorage.getItem(KEY);
-  if (existing) return existing;
+  try {
+    const existing = sessionStorage.getItem(KEY);
+    if (existing) return existing;
+  } catch {
+    // sessionStorage may be blocked (private mode, etc.)
+  }
 
   // Simple UUID v4 – no crypto dependency needed for a session ID
   const id = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {

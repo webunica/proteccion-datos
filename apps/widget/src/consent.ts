@@ -15,6 +15,7 @@ import { getCookie, setCookie } from './utils';
 const CONSENT_COOKIE = 'ley21719_consent';
 const CONSENT_VERSION = '1.0';
 const STORAGE_KEY = 'ley21719_consent';
+const SESSION_STORAGE_KEY = 'ley21719_session_id';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -72,14 +73,14 @@ export function getConsentState(): ConsentState | null {
  * Persists `state` to a 365-day cookie and to localStorage.
  */
 export function saveConsentState(state: ConsentState): void {
-  const serialized = encodeURIComponent(JSON.stringify(state));
+  const json = JSON.stringify(state);
 
   // 1-year cookie
-  setCookie(CONSENT_COOKIE, JSON.stringify(state), 365);
+  setCookie(CONSENT_COOKIE, json, 365);
 
   // localStorage backup
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(STORAGE_KEY, json);
   } catch {
     // storage quota exceeded or private mode — ignore
   }
@@ -92,19 +93,37 @@ export function saveConsentState(state: ConsentState): void {
 /**
  * Returns `true` when a valid, up-to-date consent record exists.
  * Consent is considered stale when the stored version does not match
- * the current `CONSENT_VERSION`.
+ * `expectedVersion` (defaults to `CONSENT_VERSION`).
  */
-export function hasValidConsent(): boolean {
+export function hasValidConsent(
+  expectedVersion: string = CONSENT_VERSION,
+): boolean {
   const state = getConsentState();
   if (!state) return false;
   if (!state.given) return false;
-  if (state.version !== CONSENT_VERSION) return false;
+  if (state.version !== expectedVersion) return false;
   return true;
 }
 
 // ---------------------------------------------------------------------------
 // API sync
 // ---------------------------------------------------------------------------
+
+/**
+ * Returns a session ID persisted in `sessionStorage` under `ley21719_session_id`,
+ * falling back to `generateSessionId()` if `sessionStorage` is unavailable.
+ */
+function getOrCreateSessionId(): string {
+  try {
+    const existing = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing) return existing;
+    const id = generateSessionId();
+    sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+    return id;
+  } catch {
+    return generateSessionId();
+  }
+}
 
 /**
  * Sends the consent record to the backend for audit-trail purposes.
@@ -115,7 +134,7 @@ export async function sendConsentToAPI(
   apiBaseUrl: string,
   state: ConsentState,
 ): Promise<void> {
-  const sessionId = generateSessionId();
+  const sessionId = getOrCreateSessionId();
 
   await fetch(`${apiBaseUrl}/api/consent`, {
     method: 'POST',

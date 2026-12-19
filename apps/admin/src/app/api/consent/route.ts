@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import type { ConsentPostBody } from '@/types/shared';
+import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,6 +18,25 @@ function getAdminClient() {
 
 export async function POST(request: NextRequest) {
   try {
+    const ip = getClientIp(request);
+    const rateLimit = checkRateLimit(`consent:${ip}`, {
+      maxRequests: 30,
+      windowMs: 60 * 1000,
+    });
+
+    if (!rateLimit.allowed) {
+      return NextResponse.json(
+        { error: 'Demasiados registros de consentimiento. Intenta nuevamente en unos segundos.' },
+        {
+          status: 429,
+          headers: {
+            ...corsHeaders(),
+            'Retry-After': String(rateLimit.retryAfterSeconds),
+          },
+        }
+      );
+    }
+
     const supabase = getAdminClient();
     const body: ConsentPostBody = await request.json();
     const { tenant_slug, session_id, categories, policy_version } = body;
@@ -44,12 +64,10 @@ export async function POST(request: NextRequest) {
     }
 
     // Anonimización criptográfica de la dirección IP
-    const forwarded = request.headers.get('x-forwarded-for');
-    const ip = forwarded ? forwarded.split(',')[0].trim() : 'unknown';
     const ipHash = hashIP(ip);
 
     // Generación de Prueba Criptográfica HMAC-SHA256 con Marca de Tiempo (Art. 21 y Carga de la Prueba Ley 21.719)
-    const hmacSecret = process.env.IP_HASH_SALT || 'ley21719-consent-hmac-secret-v1';
+    const hmacSecret = getIpHashSalt('dev-only-ley21719-consent-hmac-secret');
     const timestamp = Date.now();
     const canonicalPayload = `${tenant.id}:${session_id}:${timestamp}:${JSON.stringify({
       essential: !!categories.essential,
@@ -123,7 +141,19 @@ function corsHeaders() {
   };
 }
 
+function getIpHashSalt(devFallback: string): string {
+  const secret = process.env.IP_HASH_SALT;
+  if (secret && secret.trim().length > 0) {
+    return secret;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('IP_HASH_SALT es obligatorio en entorno de producción');
+  }
+  console.warn('[SECURITY] IP_HASH_SALT no está definido; usando fallback local solo para desarrollo.');
+  return devFallback;
+}
+
 function hashIP(ip: string): string {
-  const salt = process.env.IP_HASH_SALT || 'ley21719-salt-default-secure';
+  const salt = getIpHashSalt('dev-only-ley21719-ip-salt');
   return crypto.createHash('sha256').update(ip + salt).digest('hex');
 }
